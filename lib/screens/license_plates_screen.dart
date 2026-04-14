@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import '../constants/app_colors.dart';
+import '../models/backend/user_vehicle_dto.dart';
 import '../models/models.dart';
+import '../services/backend_user_service.dart';
 
 class LicensePlatesScreen extends StatefulWidget {
   const LicensePlatesScreen({super.key});
@@ -10,22 +12,44 @@ class LicensePlatesScreen extends StatefulWidget {
 }
 
 class _LicensePlatesScreenState extends State<LicensePlatesScreen> {
-  final List<LicensePlate> _plates = [
-    LicensePlate(
-      id: '1',
-      plateNumber: '51G-123.45',
-      vehicleType: VehicleType.xeMay,
-      isPrimary: true,
-      addedDate: '12/10/2023',
-      isParking: true,
-    ),
-    LicensePlate(
-      id: '2',
-      plateNumber: '59H-987.65',
-      vehicleType: VehicleType.oTo,
-      addedDate: '15/11/2023',
-    ),
-  ];
+  final BackendUserService _userService = BackendUserService.instance;
+
+  bool _isLoading = false;
+  String? _error;
+  List<UserVehicleDto> _vehicles = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadVehicles();
+  }
+
+  Future<void> _loadVehicles() async {
+    if (!mounted) return;
+    setState(() {
+      _isLoading = true;
+      _error = null;
+    });
+
+    try {
+      final vehicles = await _userService.listVehicles();
+      if (!mounted) return;
+      setState(() {
+        _vehicles = vehicles;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _error = e.toString();
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLoading = false;
+        });
+      }
+    }
+  }
 
   void _showAddPlateSheet() {
     final plateController = TextEditingController();
@@ -269,22 +293,14 @@ class _LicensePlatesScreenState extends State<LicensePlatesScreen> {
                       height: 52,
                       child: ElevatedButton(
                         onPressed: () {
-                          if (plateController.text.isNotEmpty) {
-                            final formatted = text.length > 3
-                                ? '${text.substring(0, 3)}-${text.substring(3)}'
-                                : text;
-                            setState(() {
-                              _plates.add(
-                                LicensePlate(
-                                  id: DateTime.now().millisecondsSinceEpoch
-                                      .toString(),
-                                  plateNumber: formatted,
-                                  vehicleType: selectedType,
-                                ),
-                              );
-                            });
-                            Navigator.pop(ctx);
-                          }
+                          if (plateController.text.isEmpty) return;
+
+                          final formatted = text.length > 3
+                              ? '${text.substring(0, 3)}-${text.substring(3)}'
+                              : text;
+
+                          Navigator.pop(ctx);
+                          _addVehicle(formatted, selectedType);
                         },
                         style: ElevatedButton.styleFrom(
                           backgroundColor: AppColors.primary,
@@ -307,6 +323,106 @@ class _LicensePlatesScreenState extends State<LicensePlatesScreen> {
               ),
             );
           },
+        );
+      },
+    );
+  }
+
+  Future<void> _addVehicle(String plate, VehicleType type) async {
+    final backendType = type == VehicleType.oTo ? 'car' : 'motorbike';
+
+    try {
+      await _userService.addVehicle(
+        licensePlate: plate,
+        vehicleType: backendType,
+      );
+      await _loadVehicles();
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Thêm biển số thành công')));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(e.toString())));
+    }
+  }
+
+  Future<void> _setDefaultVehicle(UserVehicleDto vehicle) async {
+    try {
+      await _userService.setDefaultVehicle(vehicle.id);
+      await _loadVehicles();
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Đã đặt làm mặc định')));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(e.toString())));
+    }
+  }
+
+  Future<void> _deleteVehicle(UserVehicleDto vehicle) async {
+    try {
+      await _userService.deleteVehicle(vehicle.id);
+      await _loadVehicles();
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Đã xóa biển số')));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(e.toString())));
+    }
+  }
+
+  void _showVehicleActions(UserVehicleDto vehicle) {
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.white,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.star_outline),
+                title: const Text('Đặt làm mặc định'),
+                enabled: !vehicle.isDefault,
+                onTap: vehicle.isDefault
+                    ? null
+                    : () {
+                        Navigator.pop(ctx);
+                        _setDefaultVehicle(vehicle);
+                      },
+              ),
+              ListTile(
+                leading: const Icon(
+                  Icons.delete_outline,
+                  color: AppColors.error,
+                ),
+                title: const Text('Xóa biển số'),
+                textColor: AppColors.error,
+                iconColor: AppColors.error,
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _deleteVehicle(vehicle);
+                },
+              ),
+              const SizedBox(height: 6),
+            ],
+          ),
         );
       },
     );
@@ -344,6 +460,24 @@ class _LicensePlatesScreenState extends State<LicensePlatesScreen> {
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
+          if (_error != null)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              margin: const EdgeInsets.only(bottom: 12),
+              decoration: BoxDecoration(
+                color: AppColors.errorLight,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                _error!,
+                style: const TextStyle(
+                  color: AppColors.error,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
           // Active parking banner
           Container(
             padding: const EdgeInsets.all(16),
@@ -394,17 +528,34 @@ class _LicensePlatesScreenState extends State<LicensePlatesScreen> {
             ),
           ),
           const SizedBox(height: 16),
-          // Plates list
-          ..._plates.map((plate) => _buildPlateCard(plate)),
+          if (_isLoading && _vehicles.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 30),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (_vehicles.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 20),
+              child: Center(
+                child: Text(
+                  'Bạn chưa có biển số nào',
+                  style: TextStyle(color: AppColors.textSecondary),
+                ),
+              ),
+            )
+          else
+            ..._vehicles.map(_buildPlateCard),
         ],
       ),
     );
   }
 
-  Widget _buildPlateCard(LicensePlate plate) {
-    final parts = plate.plateNumber.split('-');
+  Widget _buildPlateCard(UserVehicleDto vehicle) {
+    final plateNumber = vehicle.licensePlate;
+    final parts = plateNumber.split('-');
     final prefix = parts.isNotEmpty ? parts[0] : '';
     final suffix = parts.length > 1 ? parts[1] : '';
+    final addedDate = _formatDate(vehicle.createdAt);
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -461,7 +612,7 @@ class _LicensePlatesScreenState extends State<LicensePlatesScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  plate.plateNumber,
+                  plateNumber,
                   style: const TextStyle(
                     fontSize: 17,
                     fontWeight: FontWeight.w600,
@@ -470,7 +621,7 @@ class _LicensePlatesScreenState extends State<LicensePlatesScreen> {
                 const SizedBox(height: 4),
                 Row(
                   children: [
-                    if (plate.isPrimary)
+                    if (vehicle.isDefault)
                       Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 8,
@@ -481,7 +632,7 @@ class _LicensePlatesScreenState extends State<LicensePlatesScreen> {
                           borderRadius: BorderRadius.circular(4),
                         ),
                         child: Text(
-                          plate.vehicleType == VehicleType.xeMay
+                          vehicle.vehicleType == 'motorbike'
                               ? 'XE MÁY CHÍNH'
                               : 'Ô TÔ CHÍNH',
                           style: const TextStyle(
@@ -491,10 +642,10 @@ class _LicensePlatesScreenState extends State<LicensePlatesScreen> {
                           ),
                         ),
                       ),
-                    if (plate.addedDate != null) ...[
+                    if (addedDate != null) ...[
                       const SizedBox(width: 8),
                       Text(
-                        '• ${plate.addedDate}',
+                        '• $addedDate',
                         style: const TextStyle(
                           fontSize: 12,
                           color: AppColors.textSecondary,
@@ -503,38 +654,24 @@ class _LicensePlatesScreenState extends State<LicensePlatesScreen> {
                     ],
                   ],
                 ),
-                if (plate.isParking) ...[
-                  const SizedBox(height: 4),
-                  Row(
-                    children: [
-                      Container(
-                        width: 8,
-                        height: 8,
-                        decoration: const BoxDecoration(
-                          color: AppColors.success,
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      const Text(
-                        'Đang trong bãi',
-                        style: TextStyle(
-                          fontSize: 13,
-                          color: AppColors.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
               ],
             ),
           ),
           IconButton(
             icon: const Icon(Icons.more_vert, color: AppColors.grey),
-            onPressed: () {},
+            onPressed: () => _showVehicleActions(vehicle),
           ),
         ],
       ),
     );
+  }
+
+  String? _formatDate(DateTime? dateTime) {
+    if (dateTime == null) return null;
+    final d = dateTime.toLocal();
+    final day = d.day.toString().padLeft(2, '0');
+    final month = d.month.toString().padLeft(2, '0');
+    final year = d.year.toString();
+    return '$day/$month/$year';
   }
 }

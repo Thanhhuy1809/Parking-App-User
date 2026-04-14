@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../constants/app_colors.dart';
+import '../services/backend_auth_service.dart';
 import 'login_screen.dart';
 
 class RegisterScreen extends StatefulWidget {
@@ -12,6 +13,9 @@ class RegisterScreen extends StatefulWidget {
 class _RegisterScreenState extends State<RegisterScreen> {
   int _currentStep = 0;
   final _pageController = PageController();
+  final BackendAuthService _authService = BackendAuthService.instance;
+
+  bool _isRegistering = false;
 
   // Step 1
   final _nameController = TextEditingController();
@@ -39,7 +43,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
     super.dispose();
   }
 
-  void _nextStep() {
+  Future<void> _nextStep() async {
     if (_currentStep < 2) {
       setState(() => _currentStep++);
       _pageController.animateToPage(
@@ -47,15 +51,90 @@ class _RegisterScreenState extends State<RegisterScreen> {
         duration: const Duration(milliseconds: 300),
         curve: Curves.easeInOut,
       );
-    } else {
-      // Complete registration
+      return;
+    }
+
+    if (_isRegistering) return;
+
+    final fullName = _nameController.text.trim();
+    final rawPhone = _phoneController.text.trim();
+    final phoneDigits = rawPhone.replaceAll(RegExp(r'\D'), '');
+    final password = _passwordController.text;
+    final confirmPassword = _confirmPasswordController.text;
+
+    if (fullName.isEmpty) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Vui lòng nhập họ và tên')));
+      return;
+    }
+
+    if (phoneDigits.isEmpty || phoneDigits.length < 9) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Số điện thoại không hợp lệ')),
+      );
+      return;
+    }
+
+    if (password.isEmpty || confirmPassword.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Vui lòng nhập đầy đủ mật khẩu')),
+      );
+      return;
+    }
+
+    if (password.length < 8) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Mật khẩu phải có ít nhất 8 ký tự')),
+      );
+      return;
+    }
+
+    if (password != confirmPassword) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Mật khẩu xác nhận không khớp')),
+      );
+      return;
+    }
+
+    final plates = <String>{..._plates};
+    final typedPlate = _plateController.text.trim();
+    if (typedPlate.isNotEmpty) {
+      plates.add(_formatPlate(typedPlate));
+    }
+    plates.removeWhere((p) => p.trim().isEmpty);
+
+    setState(() => _isRegistering = true);
+    try {
+      await _authService.register(
+        username: rawPhone,
+        password: password,
+        fullName: fullName,
+        phone: rawPhone,
+        gender: _selectedGender,
+        licensePlates: plates.toList(),
+      );
+
+      if (!mounted) return;
+
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('Đăng ký thành công!')));
       Navigator.of(context).pushAndRemoveUntil(
-        MaterialPageRoute(builder: (_) => const LoginScreen()),
+        MaterialPageRoute(
+          builder: (_) => LoginScreen(initialUsername: rawPhone),
+        ),
         (route) => false,
       );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(e.toString())));
+    } finally {
+      if (mounted) {
+        setState(() => _isRegistering = false);
+      }
     }
   }
 
@@ -75,12 +154,19 @@ class _RegisterScreenState extends State<RegisterScreen> {
   // Password strength
   int _getPasswordStrength(String password) {
     int strength = 0;
-    if (password.length >= 8) strength++;
-    if (password.contains(RegExp(r'[a-z]')) &&
-        password.contains(RegExp(r'[A-Z]')))
+    if (password.length >= 8) {
       strength++;
-    if (password.contains(RegExp(r'[0-9]'))) strength++;
-    if (password.contains(RegExp(r'[!@#$%^&*(),.?":{}|<>]'))) strength++;
+    }
+    if (password.contains(RegExp(r'[a-z]')) &&
+        password.contains(RegExp(r'[A-Z]'))) {
+      strength++;
+    }
+    if (password.contains(RegExp(r'[0-9]'))) {
+      strength++;
+    }
+    if (password.contains(RegExp(r'[!@#$%^&*(),.?":{}|<>]'))) {
+      strength++;
+    }
     return strength;
   }
 
@@ -132,7 +218,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
         backgroundColor: AppColors.white,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, color: AppColors.textPrimary),
-          onPressed: _prevStep,
+          onPressed: _isRegistering ? null : _prevStep,
         ),
         title: Text(
           _currentStep == 0 ? 'Tạo tài khoản' : 'Đăng ký',
@@ -331,7 +417,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
             width: double.infinity,
             height: 52,
             child: ElevatedButton(
-              onPressed: _nextStep,
+              onPressed: _isRegistering ? null : _nextStep,
               style: ElevatedButton.styleFrom(
                 backgroundColor: AppColors.primary,
                 foregroundColor: Colors.white,
@@ -567,7 +653,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
             width: double.infinity,
             height: 52,
             child: ElevatedButton(
-              onPressed: _nextStep,
+              onPressed: _isRegistering ? null : _nextStep,
               style: ElevatedButton.styleFrom(
                 backgroundColor: AppColors.primary,
                 foregroundColor: Colors.white,
@@ -772,7 +858,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
             width: double.infinity,
             height: 52,
             child: ElevatedButton(
-              onPressed: _nextStep,
+              onPressed: _isRegistering ? null : _nextStep,
               style: ElevatedButton.styleFrom(
                 backgroundColor: AppColors.primary,
                 foregroundColor: Colors.white,

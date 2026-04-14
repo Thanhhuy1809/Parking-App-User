@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
 import '../constants/app_colors.dart';
+import '../models/backend/parking_reservation_dto.dart';
+import '../models/backend/parking_session_dto.dart';
+import '../services/backend_user_service.dart';
 import 'booking_screen.dart';
-import 'overtime_fee_screen.dart';
+import 'reservation_history_detail_screen.dart';
 
 class ReservationsScreen extends StatefulWidget {
   const ReservationsScreen({super.key});
@@ -13,17 +16,166 @@ class ReservationsScreen extends StatefulWidget {
 class _ReservationsScreenState extends State<ReservationsScreen>
     with SingleTickerProviderStateMixin {
   late TabController _tabController;
+  final BackendUserService _userService = BackendUserService.instance;
+
+  bool _isSyncLoading = false;
+  bool _isReservationLoading = false;
+  String? _syncError;
+  String? _reservationError;
+  List<ParkingSessionDto> _syncedSessions = [];
+  List<ParkingReservationDto> _syncedReservations = [];
+
+  Future<void> _loadSessionsFromBackend() async {
+    if (!mounted) return;
+    setState(() {
+      _isSyncLoading = true;
+      _isReservationLoading = true;
+      _syncError = null;
+      _reservationError = null;
+    });
+
+    try {
+      final sessions = await _userService.listMySessions(limit: 200);
+      if (!mounted) return;
+
+      setState(() {
+        _syncedSessions = sessions;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _syncError = e.toString();
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSyncLoading = false;
+        });
+      }
+    }
+
+    try {
+      final reservations = await _userService.listMyReservations(limit: 200);
+      if (!mounted) return;
+
+      reservations.sort((a, b) {
+        final aTime = a.arrivalTime ?? DateTime.fromMillisecondsSinceEpoch(0);
+        final bTime = b.arrivalTime ?? DateTime.fromMillisecondsSinceEpoch(0);
+        return bTime.compareTo(aTime);
+      });
+
+      setState(() {
+        _syncedReservations = reservations;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _reservationError = e.toString();
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isReservationLoading = false;
+        });
+      }
+    }
+  }
+
+  bool get _isAnySyncLoading => _isSyncLoading || _isReservationLoading;
+
+  List<ParkingReservationDto> get _upcomingReservations {
+    return _syncedReservations.where((reservation) {
+      return _isReservationUpcomingLike(reservation.status);
+    }).toList();
+  }
+
+  List<ParkingReservationDto> get _cancelledReservations {
+    return _syncedReservations.where((reservation) {
+      return _isReservationCancelledLike(reservation.status);
+    }).toList();
+  }
+
+  List<ParkingReservationDto> get _completedReservations {
+    return _syncedReservations.where((reservation) {
+      return _isReservationCompletedLike(reservation.status);
+    }).toList();
+  }
+
+  List<ParkingSessionDto> get _activeSyncedSessions {
+    return _syncedSessions
+        .where((s) => s.status == 'IN_PARKING' || s.status == 'WAIT_PAYMENT')
+        .toList();
+  }
+
+  List<ParkingSessionDto> get _cancelledSyncedSessions {
+    return _syncedSessions.where((s) => s.status == 'CANCELLED').toList();
+  }
+
+  List<ParkingSessionDto> get _historySyncedSessions {
+    return _syncedSessions.where((s) => s.status == 'PAID').toList();
+  }
+
+  String _normalizedReservationStatus(String status) {
+    return status.trim().toUpperCase();
+  }
+
+  bool _isReservationUpcomingLike(String status) {
+    final normalized = _normalizedReservationStatus(status);
+    return normalized == 'ACTIVE';
+  }
+
+  bool _isReservationCancelledLike(String status) {
+    final normalized = _normalizedReservationStatus(status);
+    return normalized == 'CANCELLED' ||
+        normalized == 'EXPIRED' ||
+        normalized == 'FAILED' ||
+        normalized == 'REJECTED';
+  }
+
+  bool _isReservationCompletedLike(String status) {
+    final normalized = _normalizedReservationStatus(status);
+    return normalized == 'ACTIVE' ||
+        normalized == 'PAID' ||
+        normalized == 'COMPLETED' ||
+        normalized == 'DONE';
+  }
 
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 4, vsync: this);
+    _tabController = TabController(length: 3, vsync: this);
+    _loadSessionsFromBackend();
   }
 
   @override
   void dispose() {
     _tabController.dispose();
     super.dispose();
+  }
+
+  Future<void> _openReservationDetail(ParkingReservationDto reservation) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) =>
+            ReservationHistoryDetailScreen(reservation: reservation),
+      ),
+    );
+
+    if (!mounted) return;
+    _loadSessionsFromBackend();
+  }
+
+  Future<void> _openSessionDetail(ParkingSessionDto session) async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ReservationHistoryDetailScreen(session: session),
+      ),
+    );
+
+    if (!mounted) return;
+    _loadSessionsFromBackend();
   }
 
   @override
@@ -47,13 +199,30 @@ class _ReservationsScreenState extends State<ReservationsScreen>
                       ),
                     ),
                     const Spacer(),
+                    IconButton(
+                      onPressed: _isAnySyncLoading
+                          ? null
+                          : _loadSessionsFromBackend,
+                      icon: _isAnySyncLoading
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.refresh, color: AppColors.primary),
+                      tooltip: 'Làm mới dữ liệu',
+                    ),
                     OutlinedButton.icon(
-                      onPressed: () => Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => const BookingScreen(),
-                        ),
-                      ),
+                      onPressed: () async {
+                        await Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const BookingScreen(),
+                          ),
+                        );
+                        if (!mounted) return;
+                        _loadSessionsFromBackend();
+                      },
                       icon: const Icon(Icons.add, size: 18),
                       label: const Text('Đặt mới'),
                       style: OutlinedButton.styleFrom(
@@ -71,6 +240,46 @@ class _ReservationsScreenState extends State<ReservationsScreen>
                   ],
                 ),
               ),
+              if (_syncError != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: AppColors.errorLight,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      _syncError!,
+                      style: const TextStyle(
+                        color: AppColors.error,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
+              if (_reservationError != null && _reservationError != _syncError)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: AppColors.errorLight,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      _reservationError!,
+                      style: const TextStyle(
+                        color: AppColors.error,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ),
               const SizedBox(height: 12),
               // Tabs
               TabBar(
@@ -87,7 +296,6 @@ class _ReservationsScreenState extends State<ReservationsScreen>
                 tabs: const [
                   Tab(text: 'Sắp tới'),
                   Tab(text: 'Đang giữ'),
-                  Tab(text: 'Đã hủy'),
                   Tab(text: 'Lịch sử'),
                 ],
               ),
@@ -97,7 +305,6 @@ class _ReservationsScreenState extends State<ReservationsScreen>
                   children: [
                     _buildUpcomingTab(),
                     _buildActiveTab(),
-                    _buildCancelledTab(),
                     _buildHistoryTab(),
                   ],
                 ),
@@ -110,296 +317,52 @@ class _ReservationsScreenState extends State<ReservationsScreen>
   }
 
   Widget _buildUpcomingTab() {
-    return SingleChildScrollView(
+    if (_isAnySyncLoading && _syncedReservations.isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    if (_upcomingReservations.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(Icons.event_available, size: 60, color: AppColors.greyLight),
+            const SizedBox(height: 12),
+            const Text(
+              'Chưa có lượt đặt chỗ đã thanh toán',
+              style: TextStyle(color: AppColors.textSecondary),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return ListView.separated(
       padding: const EdgeInsets.all(16),
-      child: Column(
-        children: [
-          // Upcoming card
-          Container(
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(16),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.05),
-                  blurRadius: 10,
-                  offset: const Offset(0, 2),
-                ),
-              ],
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // Image placeholder
-                Stack(
-                  children: [
-                    Container(
-                      height: 140,
-                      width: double.infinity,
-                      decoration: BoxDecoration(
-                        color: AppColors.greyBackground,
-                        borderRadius: const BorderRadius.vertical(
-                          top: Radius.circular(16),
-                        ),
-                        image: const DecorationImage(
-                          image: NetworkImage(
-                            'https://images.unsplash.com/photo-1506521781263-d8422e82f27a?w=400',
-                          ),
-                          fit: BoxFit.cover,
-                        ),
-                      ),
-                    ),
-                    Positioned(
-                      top: 12,
-                      right: 12,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.black54,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Row(
-                          children: [
-                            const Text('🟡 ', style: TextStyle(fontSize: 10)),
-                            const Text(
-                              'Đang chờ',
-                              style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 12,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        '04/03/2026 - 08:00',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                          color: AppColors.primary,
-                        ),
-                      ),
-                      const SizedBox(height: 4),
-                      const Text(
-                        'Biển số: 51G-12345',
-                        style: TextStyle(
-                          fontSize: 14,
-                          color: AppColors.textSecondary,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                        decoration: BoxDecoration(
-                          color: AppColors.warning.withValues(alpha: 0.1),
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        child: Row(
-                          children: [
-                            Icon(
-                              Icons.hourglass_top,
-                              size: 16,
-                              color: AppColors.warning,
-                            ),
-                            const SizedBox(width: 8),
-                            Text(
-                              'Chỗ giữ đến: 08:15 (còn 14 phút)',
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: AppColors.warning,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 16),
-          // Active parking info
-          Container(
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(
-                color: AppColors.success.withValues(alpha: 0.3),
-              ),
-            ),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      Icons.check_circle,
-                      color: AppColors.success,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 8),
-                    const Text(
-                      'Chỗ của bạn đang được giữ',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
-                        color: AppColors.success,
-                      ),
-                    ),
-                    const Spacer(),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: AppColors.success.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: const Text(
-                        'ACTIVE',
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
-                          color: AppColors.success,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 14),
-                Row(
-                  children: [
-                    Container(
-                      width: 64,
-                      height: 64,
-                      decoration: BoxDecoration(
-                        color: AppColors.primary.withValues(alpha: 0.08),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: const Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text(
-                            '23',
-                            style: TextStyle(
-                              fontSize: 22,
-                              fontWeight: FontWeight.bold,
-                              color: AppColors.primary,
-                            ),
-                          ),
-                          Text(
-                            'KHU A',
-                            style: TextStyle(
-                              fontSize: 9,
-                              fontWeight: FontWeight.w600,
-                              color: AppColors.primary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'Ô số 23 - Khu A',
-                            style: TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          const Text(
-                            'Vị trí: Tầng hầm B1, Lối vào số 2',
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: AppColors.textSecondary,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Row(
-                            children: [
-                              const Text(
-                                '00:45:12',
-                                style: TextStyle(
-                                  fontSize: 20,
-                                  fontWeight: FontWeight.bold,
-                                  color: AppColors.success,
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              const Text(
-                                'ĐÃ GỬI',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: AppColors.textSecondary,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 16),
-          // History section
-          const Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              'LỊCH SỬ GẦN ĐÂY',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: AppColors.textSecondary,
-                letterSpacing: 0.5,
-              ),
-            ),
-          ),
-          const SizedBox(height: 8),
-          _buildHistoryItem(
-            'Vincom Center Đồng Khởi',
-            '01/03/2024 • 2 giờ 30 phút',
-            '45.000đ',
-            'Hoàn tất',
-            AppColors.success,
-          ),
-          const SizedBox(height: 8),
-          _buildHistoryItem(
-            'Bãi xe 24/7 Quận 1',
-            '28/02/2024 • 1 giờ 15 phút',
-            '20.000đ',
-            'Đã hủy',
-            AppColors.error,
-          ),
-        ],
-      ),
+      itemCount: _upcomingReservations.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 10),
+      itemBuilder: (_, index) =>
+          _buildReservationItem(_upcomingReservations[index]),
     );
   }
 
   Widget _buildActiveTab() {
+    if (_isSyncLoading && _syncedSessions.isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    if (_activeSyncedSessions.isNotEmpty) {
+      return ListView.separated(
+        padding: const EdgeInsets.all(16),
+        itemCount: _activeSyncedSessions.length,
+        separatorBuilder: (_, __) => const SizedBox(height: 10),
+        itemBuilder: (_, index) => _buildSyncedSessionItem(
+          _activeSyncedSessions[index],
+          fallbackStatus: 'Đang giữ',
+        ),
+      );
+    }
+
     return Center(
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
@@ -415,15 +378,65 @@ class _ReservationsScreenState extends State<ReservationsScreen>
     );
   }
 
-  Widget _buildCancelledTab() {
+  Widget _buildHistoryTab() {
+    if (_isAnySyncLoading &&
+        _syncedSessions.isEmpty &&
+        _syncedReservations.isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+
+    final entries = <_HistoryCardEntry>[];
+
+    for (final reservation in [
+      ..._completedReservations,
+      ..._cancelledReservations,
+    ]) {
+      entries.add(
+        _HistoryCardEntry(
+          sortAt:
+              reservation.updatedAt ??
+              reservation.arrivalTime ??
+              reservation.createdAt ??
+              DateTime.fromMillisecondsSinceEpoch(0),
+          child: _buildReservationItem(reservation),
+        ),
+      );
+    }
+
+    for (final session in [
+      ..._historySyncedSessions,
+      ..._cancelledSyncedSessions,
+    ]) {
+      entries.add(
+        _HistoryCardEntry(
+          sortAt:
+              session.timeOut ??
+              session.timeIn ??
+              DateTime.fromMillisecondsSinceEpoch(0),
+          child: _buildSyncedSessionItem(session, fallbackStatus: 'Lịch sử'),
+        ),
+      );
+    }
+
+    entries.sort((a, b) => b.sortAt.compareTo(a.sortAt));
+    final cards = entries.map((entry) => entry.child).toList();
+
+    if (cards.isNotEmpty) {
+      return ListView.separated(
+        padding: const EdgeInsets.all(16),
+        itemCount: cards.length,
+        separatorBuilder: (_, __) => const SizedBox(height: 10),
+        itemBuilder: (_, index) => cards[index],
+      );
+    }
     return Center(
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(Icons.cancel_outlined, size: 60, color: AppColors.greyLight),
+          Icon(Icons.history, size: 60, color: AppColors.greyLight),
           const SizedBox(height: 12),
           const Text(
-            'Không có lượt hủy',
+            'Chưa có giao dịch hoàn tất hoặc hủy',
             style: TextStyle(color: AppColors.textSecondary),
           ),
         ],
@@ -431,27 +444,207 @@ class _ReservationsScreenState extends State<ReservationsScreen>
     );
   }
 
-  Widget _buildHistoryTab() {
-    return ListView(
-      padding: const EdgeInsets.all(16),
-      children: [
-        _buildHistoryItem(
-          'Vincom Center Đồng Khởi',
-          '01/03/2024 • 2 giờ 30 phút',
-          '45.000đ',
-          'Hoàn tất',
-          AppColors.success,
-        ),
-        const SizedBox(height: 8),
-        _buildHistoryItem(
-          'Bãi xe 24/7 Quận 1',
-          '28/02/2024 • 1 giờ 15 phút',
-          '20.000đ',
-          'Đã hủy',
-          AppColors.error,
-        ),
-      ],
+  Widget _buildSyncedSessionItem(
+    ParkingSessionDto session, {
+    required String fallbackStatus,
+  }) {
+    final status = _statusLabel(session.status, fallbackStatus);
+    final statusColor = _statusColor(session.status);
+    final detail = _sessionDetail(session);
+
+    return _buildHistoryItem(
+      session.licensePlate.isEmpty ? 'Phiên gửi xe' : session.licensePlate,
+      detail,
+      _formatMoney(session.amount),
+      status,
+      statusColor,
+      onTap: () => _openSessionDetail(session),
     );
+  }
+
+  Widget _buildReservationItem(ParkingReservationDto reservation) {
+    final status = _reservationStatusLabel(reservation.status);
+    final color = _reservationStatusColor(reservation.status);
+    final arrival = reservation.arrivalTime?.toLocal();
+    final end = _reservationEndTime(arrival, reservation.durationHours);
+    final durationText = _reservationDurationText(reservation.durationHours);
+    final spotText =
+        reservation.spotNumber == null || reservation.spotNumber!.isEmpty
+        ? null
+        : (reservation.zone == null || reservation.zone!.isEmpty
+              ? 'Ô ${reservation.spotNumber}'
+              : 'Ô ${reservation.spotNumber} - Khu ${reservation.zone}');
+
+    final detail = arrival == null
+        ? 'Biển số: ${reservation.licensePlate.isEmpty ? '--' : reservation.licensePlate}\nKhông có thời gian đến'
+        : [
+            'Biển số: ${reservation.licensePlate.isEmpty ? '--' : reservation.licensePlate}',
+            'Đến: ${_formatDateTime(arrival)}',
+            'Giữ chỗ: $durationText',
+            'Kết thúc: ${_formatDateTime(end)}',
+            if (spotText != null) 'Vị trí: $spotText',
+          ].join('\n');
+
+    final title = reservation.bookingCode.trim().isNotEmpty
+        ? '${reservation.bookingCode} • ${reservation.licensePlate}'
+        : (reservation.licensePlate.isEmpty
+              ? 'Lượt đặt chỗ'
+              : reservation.licensePlate);
+
+    return _buildHistoryItem(
+      title,
+      detail,
+      _formatMoney(reservation.estimatedFee.toDouble()),
+      status,
+      color,
+      onTap: () => _openReservationDetail(reservation),
+    );
+  }
+
+  String _sessionDetail(ParkingSessionDto session) {
+    final inTime = _formatDateTime(session.timeIn);
+    final vehicle = _vehicleLabel(session.vehicleType);
+    return '$vehicle • $inTime';
+  }
+
+  String _vehicleLabel(String vehicleType) {
+    switch (vehicleType) {
+      case 'motorcycle':
+        return 'Xe máy';
+      case 'truck':
+        return 'Xe tải';
+      case 'bus':
+        return 'Xe bus';
+      default:
+        return 'Ô tô';
+    }
+  }
+
+  String _statusLabel(String status, String fallback) {
+    switch (status) {
+      case 'IN_PARKING':
+        return 'Đang giữ';
+      case 'WAIT_PAYMENT':
+        return 'Chờ thanh toán';
+      case 'PAID':
+        return 'Hoàn tất';
+      case 'CANCELLED':
+        return 'Đã hủy';
+      case 'DEBT':
+      case 'UNPAID':
+        return 'Chưa TT';
+      default:
+        return fallback;
+    }
+  }
+
+  String _reservationStatusLabel(String status) {
+    switch (status.trim().toUpperCase()) {
+      case 'UPCOMING':
+        return 'Sắp tới';
+      case 'ACTIVE':
+        return 'Đang giữ chỗ';
+      case 'PENDING':
+        return 'Đang chờ';
+      case 'CONFIRMED':
+        return 'Đã xác nhận';
+      case 'WAIT_PAYMENT':
+        return 'Chờ thanh toán';
+      case 'IN_PARKING':
+        return 'Đang giữ';
+      case 'CANCELLED':
+        return 'Đã hủy';
+      case 'PAID':
+      case 'COMPLETED':
+      case 'DONE':
+        return 'Hoàn tất';
+      case 'EXPIRED':
+        return 'Hết hạn';
+      default:
+        return status.isEmpty ? 'Không rõ' : status;
+    }
+  }
+
+  Color _reservationStatusColor(String status) {
+    switch (status.trim().toUpperCase()) {
+      case 'UPCOMING':
+      case 'ACTIVE':
+      case 'PENDING':
+      case 'WAIT_PAYMENT':
+        return AppColors.warning;
+      case 'CONFIRMED':
+      case 'IN_PARKING':
+      case 'PAID':
+      case 'COMPLETED':
+      case 'DONE':
+        return AppColors.success;
+      case 'CANCELLED':
+      case 'EXPIRED':
+        return AppColors.error;
+      default:
+        return AppColors.textSecondary;
+    }
+  }
+
+  Color _statusColor(String status) {
+    switch (status) {
+      case 'IN_PARKING':
+      case 'WAIT_PAYMENT':
+        return AppColors.warning;
+      case 'PAID':
+        return AppColors.success;
+      case 'CANCELLED':
+        return AppColors.error;
+      case 'DEBT':
+      case 'UNPAID':
+        return AppColors.error;
+      default:
+        return AppColors.textSecondary;
+    }
+  }
+
+  String _formatDateTime(DateTime? dateTime) {
+    if (dateTime == null) return '-';
+    final d = dateTime.toLocal();
+    final day = d.day.toString().padLeft(2, '0');
+    final month = d.month.toString().padLeft(2, '0');
+    final year = d.year.toString();
+    final hour = d.hour.toString().padLeft(2, '0');
+    final minute = d.minute.toString().padLeft(2, '0');
+    return '$day/$month/$year • $hour:$minute';
+  }
+
+  DateTime? _reservationEndTime(DateTime? arrival, int durationHours) {
+    if (arrival == null) return null;
+
+    if (durationHours == -1) {
+      return DateTime(arrival.year, arrival.month, arrival.day, 23, 59);
+    }
+
+    final safeDuration = durationHours <= 0 ? 1 : durationHours;
+    return arrival.add(Duration(hours: safeDuration));
+  }
+
+  String _reservationDurationText(int durationHours) {
+    if (durationHours == -1) return 'Cả ngày';
+    if (durationHours <= 0) return '1 giờ';
+    if (durationHours == 1) return '1 giờ';
+    return '$durationHours giờ';
+  }
+
+  String _formatMoney(double amount) {
+    final intValue = amount.round();
+    final raw = intValue.toString();
+    final buffer = StringBuffer();
+
+    for (int i = 0; i < raw.length; i++) {
+      if (i > 0 && (raw.length - i) % 3 == 0) {
+        buffer.write('.');
+      }
+      buffer.write(raw[i]);
+    }
+
+    return '${buffer.toString()}đ';
   }
 
   Widget _buildHistoryItem(
@@ -459,87 +652,103 @@ class _ReservationsScreenState extends State<ReservationsScreen>
     String detail,
     String price,
     String status,
-    Color color,
-  ) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(14),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.04),
-            blurRadius: 6,
-            offset: const Offset(0, 2),
-          ),
-        ],
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 44,
-            height: 44,
-            decoration: BoxDecoration(
-              color: AppColors.greyBackground,
-              borderRadius: BorderRadius.circular(12),
+    Color color, {
+    VoidCallback? onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.04),
+              blurRadius: 6,
+              offset: const Offset(0, 2),
             ),
-            child: const Center(
-              child: Text(
-                'P',
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: AppColors.grey,
+          ],
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: AppColors.greyBackground,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: const Center(
+                child: Text(
+                  'P',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: AppColors.grey,
+                  ),
                 ),
               ),
             ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    name,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    detail,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 Text(
-                  name,
+                  price,
                   style: const TextStyle(
-                    fontSize: 14,
+                    fontSize: 15,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  detail,
-                  style: const TextStyle(
+                  status,
+                  style: TextStyle(
                     fontSize: 12,
-                    color: AppColors.textSecondary,
+                    fontWeight: FontWeight.w500,
+                    color: color,
                   ),
                 ),
               ],
             ),
-          ),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              Text(
-                price,
-                style: const TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                status,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w500,
-                  color: color,
-                ),
-              ),
+            if (onTap != null) ...[
+              const SizedBox(width: 8),
+              const Icon(Icons.chevron_right, color: AppColors.grey, size: 20),
             ],
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
+}
+
+class _HistoryCardEntry {
+  final DateTime sortAt;
+  final Widget child;
+
+  const _HistoryCardEntry({required this.sortAt, required this.child});
 }

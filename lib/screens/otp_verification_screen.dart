@@ -75,13 +75,16 @@ class _OtpVerificationScreenState extends State<OtpVerificationScreen> {
     setState(() {});
   }
 
-  void _onKeyDown(int index, KeyEvent event) {
+  KeyEventResult _onKeyEvent(int index, KeyEvent event) {
     if (event is KeyDownEvent &&
         event.logicalKey == LogicalKeyboardKey.backspace &&
         _controllers[index].text.isEmpty &&
         index > 0) {
       _focusNodes[index - 1].requestFocus();
+      return KeyEventResult.handled;
     }
+
+    return KeyEventResult.ignored;
   }
 
   void _verify() {
@@ -221,9 +224,8 @@ class _OtpVerificationScreenState extends State<OtpVerificationScreen> {
                 return SizedBox(
                   width: 48,
                   height: 56,
-                  child: KeyboardListener(
-                    focusNode: FocusNode(),
-                    onKeyEvent: (event) => _onKeyDown(index, event),
+                  child: Focus(
+                    onKeyEvent: (_, event) => _onKeyEvent(index, event),
                     child: TextField(
                       controller: _controllers[index],
                       focusNode: _focusNodes[index],

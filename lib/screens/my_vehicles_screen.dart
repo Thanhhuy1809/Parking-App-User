@@ -56,8 +56,10 @@ class _MyVehiclesScreenState extends State<MyVehiclesScreen> {
               prefix = text.substring(0, 3);
               suffix = text.substring(3);
               if (suffix.length > 3) {
-                suffix =
-                    '${suffix.substring(0, suffix.length > 5 ? 5 : suffix.length)}';
+                suffix = suffix.substring(
+                  0,
+                  suffix.length > 5 ? 5 : suffix.length,
+                );
                 if (suffix.length > 3) {
                   suffix = '${suffix.substring(0, 3)}.${suffix.substring(3)}';
                 }

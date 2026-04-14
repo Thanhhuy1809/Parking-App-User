@@ -1,12 +1,21 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import '../constants/app_colors.dart';
+import '../models/backend/parking_reservation_dto.dart';
+import '../models/backend/reservation_payment_dto.dart';
+import '../services/backend_parking_service.dart';
 import 'main_navigation.dart';
+
+enum _BookingView { confirm, payment, success }
 
 class BookingConfirmationScreen extends StatefulWidget {
   final String plateNumber;
   final DateTime date;
   final TimeOfDay time;
   final int fee;
+  final int durationHours;
+  final String? note;
 
   const BookingConfirmationScreen({
     super.key,
@@ -14,6 +23,8 @@ class BookingConfirmationScreen extends StatefulWidget {
     required this.date,
     required this.time,
     required this.fee,
+    required this.durationHours,
+    this.note,
   });
 
   @override
@@ -22,16 +33,637 @@ class BookingConfirmationScreen extends StatefulWidget {
 }
 
 class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
-  bool _showSuccess = false;
+  _BookingView _view = _BookingView.confirm;
 
-  void _confirm() {
-    setState(() => _showSuccess = true);
+  final BackendParkingService _parkingService = BackendParkingService();
+  bool _isSubmitting = false;
+  String? _submitError;
+  ParkingReservationDto? _createdReservation;
+
+  ReservationPaymentDto? _payment;
+  String _paymentStatus = 'pending';
+  String? _paymentError;
+  bool _isFetchingPaymentStatus = false;
+  bool _isManualCheckingPayment = false;
+  bool _isRegeneratingQr = false;
+  Timer? _pollTimer;
+  Timer? _countdownTimer;
+  int _remainingSeconds = 0;
+
+  String _normalizePaymentStatus(String status) {
+    return status.trim().toLowerCase();
+  }
+
+  bool _isPaidStatus(String status) {
+    final normalized = _normalizePaymentStatus(status);
+    return normalized == 'paid' ||
+        normalized == 'success' ||
+        normalized == 'completed' ||
+        normalized == 'done';
+  }
+
+  bool _isFailedStatus(String status) {
+    final normalized = _normalizePaymentStatus(status);
+    return normalized == 'failed' ||
+        normalized == 'error' ||
+        normalized == 'cancelled';
+  }
+
+  bool _isExpiredStatus(String status) {
+    final normalized = _normalizePaymentStatus(status);
+    return normalized == 'expired';
+  }
+
+  @override
+  void dispose() {
+    _stopPaymentTimers();
+    super.dispose();
+  }
+
+  void _stopPaymentTimers() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    _countdownTimer?.cancel();
+    _countdownTimer = null;
+  }
+
+  void _syncRemainingTime() {
+    final expiredAt = _payment?.expiredAt;
+    if (expiredAt == null) {
+      if (_remainingSeconds != 0) {
+        setState(() => _remainingSeconds = 0);
+      }
+      return;
+    }
+
+    final diff = expiredAt.difference(DateTime.now()).inSeconds;
+    final next = diff > 0 ? diff : 0;
+    if (next != _remainingSeconds) {
+      setState(() => _remainingSeconds = next);
+    }
+  }
+
+  void _startPaymentFlow() {
+    _stopPaymentTimers();
+    _syncRemainingTime();
+
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      _syncRemainingTime();
+    });
+
+    _pollTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (!mounted) return;
+      _checkPaymentStatus(background: true);
+    });
+
+    _checkPaymentStatus(background: true);
+  }
+
+  String get _formattedTimeLeft {
+    final minutes = _remainingSeconds ~/ 60;
+    final seconds = _remainingSeconds % 60;
+    return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _confirm() async {
+    if (_isSubmitting) return;
+
+    setState(() {
+      _isSubmitting = true;
+      _submitError = null;
+    });
+
+    try {
+      final arrival = DateTime(
+        widget.date.year,
+        widget.date.month,
+        widget.date.day,
+        widget.time.hour,
+        widget.time.minute,
+      );
+
+      final result = await _parkingService.createReservation(
+        licensePlate: widget.plateNumber,
+        arrivalTime: arrival,
+        durationHours: widget.durationHours,
+        estimatedFee: widget.fee,
+        note: widget.note,
+      );
+
+      final reservation = result.reservation;
+      final payment = result.payment;
+
+      if (!mounted) return;
+
+      final needsPayment =
+          payment != null &&
+          !_isPaidStatus(payment.status) &&
+          (payment.amount > 0 || widget.fee > 0);
+
+      if (needsPayment) {
+        setState(() {
+          _createdReservation = reservation;
+          _payment = payment;
+          _paymentStatus = _normalizePaymentStatus(payment.status);
+          _paymentError = null;
+          _view = _BookingView.payment;
+        });
+
+        _startPaymentFlow();
+      } else {
+        setState(() {
+          _createdReservation = reservation;
+          _view = _BookingView.success;
+        });
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitError = e.toString();
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.toString()), backgroundColor: AppColors.error),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSubmitting = false;
+        });
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    if (_showSuccess) return _buildSuccessView();
-    return _buildConfirmView();
+    switch (_view) {
+      case _BookingView.success:
+        return _buildSuccessView();
+      case _BookingView.payment:
+        return _buildPaymentView();
+      case _BookingView.confirm:
+        return _buildConfirmView();
+    }
+  }
+
+  Future<void> _checkPaymentStatus({
+    required bool background,
+    bool showSnackOnError = false,
+  }) async {
+    final paymentCode = _payment?.paymentCode;
+    if (paymentCode == null || paymentCode.isEmpty) return;
+    if (_isFetchingPaymentStatus) return;
+
+    setState(() {
+      _isFetchingPaymentStatus = true;
+      if (!background) {
+        _isManualCheckingPayment = true;
+        _paymentError = null;
+      }
+    });
+
+    try {
+      final result = await _parkingService.checkReservationPaymentStatus(
+        paymentCode: paymentCode,
+      );
+
+      if (!mounted) return;
+
+      var status = result.status.isEmpty
+          ? _paymentStatus
+          : _normalizePaymentStatus(result.status);
+      var paymentFromBackend = result.payment;
+
+      // If status is still pending, trigger a server-side verify to check SePay
+      // in case webhook delivery is delayed.
+      if (!_isPaidStatus(status) &&
+          !_isFailedStatus(status) &&
+          !_isExpiredStatus(status)) {
+        try {
+          final verify = await _parkingService.verifyReservationPaymentStatus(
+            paymentCode: paymentCode,
+          );
+
+          final verifiedStatus = verify.status.isEmpty
+              ? status
+              : _normalizePaymentStatus(verify.status);
+          status = verifiedStatus;
+          paymentFromBackend = verify.payment ?? paymentFromBackend;
+        } catch (_) {
+          // Keep polling status endpoint; verify endpoint may be disabled in some envs.
+        }
+      }
+
+      if (_isPaidStatus(status)) {
+        _stopPaymentTimers();
+        setState(() {
+          _paymentStatus = 'paid';
+          _payment = paymentFromBackend ?? _payment;
+          _view = _BookingView.success;
+        });
+        return;
+      }
+
+      setState(() {
+        _paymentStatus = status;
+        _payment = paymentFromBackend ?? _payment;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _paymentError = e.toString();
+      });
+      if (showSnackOnError) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(e.toString()),
+            backgroundColor: AppColors.error,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isFetchingPaymentStatus = false;
+          _isManualCheckingPayment = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _regenerateQr() async {
+    final reservationId = _createdReservation?.id;
+    if (reservationId == null || reservationId <= 0) return;
+    if (_isRegeneratingQr) return;
+
+    setState(() {
+      _isRegeneratingQr = true;
+      _paymentError = null;
+    });
+
+    try {
+      final payment = await _parkingService.createReservationPayment(
+        reservationId: reservationId,
+      );
+
+      if (!mounted) return;
+
+      setState(() {
+        _payment = payment;
+        _paymentStatus = _normalizePaymentStatus(payment.status);
+        _remainingSeconds = 0;
+      });
+
+      _startPaymentFlow();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _paymentError = e.toString();
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.toString()), backgroundColor: AppColors.error),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isRegeneratingQr = false;
+        });
+      }
+    }
+  }
+
+  Widget _buildPaymentView() {
+    final payment = _payment;
+    final reservation = _createdReservation;
+    final isFailed = _isFailedStatus(_paymentStatus);
+    final isExpired = _isExpiredStatus(_paymentStatus) || isFailed;
+
+    return Scaffold(
+      backgroundColor: AppColors.background,
+      appBar: AppBar(
+        backgroundColor: Colors.white,
+        elevation: 0.5,
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back, color: AppColors.textPrimary),
+          onPressed: () => Navigator.pop(context),
+        ),
+        title: const Text(
+          'Thanh toán đặt chỗ',
+          style: TextStyle(
+            color: AppColors.textPrimary,
+            fontSize: 18,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+        centerTitle: false,
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (_paymentError != null)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppColors.errorLight,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  _paymentError!,
+                  style: const TextStyle(
+                    color: AppColors.error,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            if (_paymentError != null) const SizedBox(height: 14),
+
+            Center(
+              child: Column(
+                children: [
+                  const Text(
+                    'Số tiền cần thanh toán',
+                    style: TextStyle(
+                      fontSize: 14,
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '${_formatCurrency(payment?.amount ?? widget.fee)}đ',
+                    style: const TextStyle(
+                      fontSize: 32,
+                      fontWeight: FontWeight.bold,
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                  color: AppColors.primary.withValues(alpha: 0.2),
+                  width: 2,
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: AppColors.primary.withValues(alpha: 0.08),
+                    blurRadius: 20,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Column(
+                children: [
+                  if (payment?.qrCodeUrl != null &&
+                      (payment!.qrCodeUrl ?? '').isNotEmpty)
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: Image.network(
+                        payment.qrCodeUrl!,
+                        width: 260,
+                        height: 260,
+                        fit: BoxFit.contain,
+                        errorBuilder: (_, __, ___) => Container(
+                          width: 260,
+                          height: 260,
+                          color: AppColors.greyBackground,
+                          alignment: Alignment.center,
+                          child: const Text(
+                            'Không tải được QR',
+                            style: TextStyle(color: AppColors.textSecondary),
+                          ),
+                        ),
+                        loadingBuilder: (context, child, loadingProgress) {
+                          if (loadingProgress == null) return child;
+                          return SizedBox(
+                            width: 260,
+                            height: 260,
+                            child: Center(
+                              child: CircularProgressIndicator(
+                                valueColor: AlwaysStoppedAnimation<Color>(
+                                  AppColors.primary,
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    )
+                  else
+                    Container(
+                      width: 260,
+                      height: 260,
+                      decoration: BoxDecoration(
+                        color: AppColors.greyBackground,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      alignment: Alignment.center,
+                      child: const Icon(
+                        Icons.qr_code_2,
+                        size: 80,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  const SizedBox(height: 14),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 18,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppColors.primary.withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(24),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.timer_outlined,
+                          size: 18,
+                          color: AppColors.primary,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          _formattedTimeLeft,
+                          style: const TextStyle(
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                            color: AppColors.primary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    isExpired
+                        ? (isFailed
+                              ? 'Thanh toán thất bại (có thể tạo lại)'
+                              : 'Mã QR đã hết hạn (có thể tạo lại)')
+                        : 'Đang chờ thanh toán... (tự động kiểm tra)',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: isExpired
+                          ? AppColors.warning
+                          : AppColors.textSecondary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 16),
+
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: AppColors.greyLight),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Thông tin thanh toán',
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  _buildInfoRow('Mã thanh toán', payment?.paymentCode ?? '--'),
+                  const SizedBox(height: 8),
+                  _buildInfoRow(
+                    'Trạng thái backend',
+                    _paymentStatus.isEmpty ? '--' : _paymentStatus,
+                  ),
+                  const SizedBox(height: 8),
+                  _buildInfoRow('Biển số', reservation?.licensePlate ?? '--'),
+                  if ((payment?.bankCode ?? '').isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: _buildInfoRow(
+                        'Ngân hàng',
+                        payment?.bankCode ?? '--',
+                      ),
+                    ),
+                  if ((payment?.accountNumber ?? '').isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: _buildInfoRow(
+                        'STK',
+                        payment?.accountNumber ?? '--',
+                      ),
+                    ),
+                  if ((payment?.accountName ?? '').isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: _buildInfoRow(
+                        'Chủ TK',
+                        payment?.accountName ?? '--',
+                      ),
+                    ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 16),
+
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton(
+                    onPressed: _isManualCheckingPayment
+                        ? null
+                        : () => _checkPaymentStatus(
+                            background: false,
+                            showSnackOnError: true,
+                          ),
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: AppColors.primary,
+                      side: const BorderSide(color: AppColors.primary),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(26),
+                      ),
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                    ),
+                    child: _isManualCheckingPayment
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Text(
+                            'KIỂM TRA LẠI',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: ElevatedButton(
+                    onPressed: (!isExpired || _isRegeneratingQr)
+                        ? null
+                        : _regenerateQr,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.primary,
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(26),
+                      ),
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      elevation: 0,
+                    ),
+                    child: _isRegeneratingQr
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              valueColor: AlwaysStoppedAnimation<Color>(
+                                Colors.white,
+                              ),
+                            ),
+                          )
+                        : const Text(
+                            'TẠO LẠI QR',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                  ),
+                ),
+              ],
+            ),
+
+            const SizedBox(height: 12),
+            const Text(
+              'Sau khi thanh toán thành công, xe đặt chỗ sẽ tự động hiển thị trên web admin.',
+              style: TextStyle(fontSize: 12, color: AppColors.textSecondary),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _buildConfirmView() {
@@ -65,6 +697,24 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
               ],
             ),
             const SizedBox(height: 24),
+            if (_submitError != null)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppColors.errorLight,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Text(
+                  _submitError!,
+                  style: const TextStyle(
+                    color: AppColors.error,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            if (_submitError != null) const SizedBox(height: 14),
             // Info card
             Container(
               padding: const EdgeInsets.all(16),
@@ -162,7 +812,7 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
                             ),
                           ),
                           Text(
-                            '~${_formatCurrency(10000)}đ',
+                            '~${_formatCurrency(widget.fee)}đ',
                             style: const TextStyle(
                               fontSize: 18,
                               fontWeight: FontWeight.bold,
@@ -246,34 +896,16 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
               ),
               child: Row(
                 children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
-                    ),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF1A1F71),
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: const Text(
-                      'VISA',
+                  Icon(Icons.qr_code_2, size: 22, color: AppColors.primary),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Text(
+                      'SePay QR (chuyển khoản nhanh)',
                       style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 12),
-                  const Text(
-                    '**** 4242',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
-                  ),
-                  const Spacer(),
-                  const Icon(
-                    Icons.arrow_forward_ios,
-                    size: 14,
-                    color: AppColors.grey,
                   ),
                 ],
               ),
@@ -283,7 +915,7 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
               width: double.infinity,
               height: 52,
               child: ElevatedButton(
-                onPressed: _confirm,
+                onPressed: _isSubmitting ? null : _confirm,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppColors.primary,
                   foregroundColor: Colors.white,
@@ -291,18 +923,30 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
                     borderRadius: BorderRadius.circular(26),
                   ),
                 ),
-                child: const Row(
+                child: Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Text(
-                      'Xác nhận & Thanh toán',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
+                    if (_isSubmitting)
+                      const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          valueColor: AlwaysStoppedAnimation<Color>(
+                            Colors.white,
+                          ),
+                        ),
+                      )
+                    else
+                      const Text(
+                        'Xác nhận & Thanh toán',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
-                    ),
-                    SizedBox(width: 8),
-                    Icon(Icons.arrow_forward, size: 20),
+                    const SizedBox(width: 8),
+                    const Icon(Icons.arrow_forward, size: 20),
                   ],
                 ),
               ),
@@ -364,9 +1008,9 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    const Text(
-                      'PKS-BK-240326-089',
-                      style: TextStyle(
+                    Text(
+                      _createdReservation?.bookingCode ?? '--',
+                      style: const TextStyle(
                         fontSize: 20,
                         fontWeight: FontWeight.bold,
                         color: AppColors.success,
@@ -390,6 +1034,18 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
                     const SizedBox(height: 16),
                     const Divider(),
                     const SizedBox(height: 12),
+                    if (_createdReservation?.spotNumber != null)
+                      Column(
+                        children: [
+                          _buildInfoRow(
+                            'Chỗ đặt',
+                            _createdReservation?.zone != null
+                                ? 'Ô ${_createdReservation?.spotNumber} - Khu ${_createdReservation?.zone}'
+                                : (_createdReservation?.spotNumber ?? '-'),
+                          ),
+                          const SizedBox(height: 8),
+                        ],
+                      ),
                     _buildInfoRow('Xe đăng ký', widget.plateNumber),
                     const SizedBox(height: 8),
                     _buildInfoRow(
@@ -490,7 +1146,9 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
                 child: ElevatedButton(
                   onPressed: () {
                     Navigator.of(context).pushAndRemoveUntil(
-                      MaterialPageRoute(builder: (_) => const MainNavigation()),
+                      MaterialPageRoute(
+                        builder: (_) => const MainNavigation(initialIndex: 1),
+                      ),
                       (route) => false,
                     );
                   },
@@ -502,7 +1160,7 @@ class _BookingConfirmationScreenState extends State<BookingConfirmationScreen> {
                     ),
                   ),
                   child: const Text(
-                    'Về trang chủ',
+                    'Xem lượt đặt chỗ',
                     style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
                   ),
                 ),

@@ -1,22 +1,128 @@
 import 'package:flutter/material.dart';
 import '../constants/app_colors.dart';
+import '../models/backend/parking_reservation_dto.dart';
+import '../models/backend/user_vehicle_dto.dart';
+import '../services/backend_parking_service.dart';
+import '../services/backend_user_service.dart';
 import 'booking_confirmation_screen.dart';
 
 class BookingScreen extends StatefulWidget {
-  const BookingScreen({super.key});
+  final String? initialPlate;
+  final DateTime? initialArrivalTime;
+  final int? initialDurationHours;
+  final String? initialNote;
+
+  const BookingScreen({
+    super.key,
+    this.initialPlate,
+    this.initialArrivalTime,
+    this.initialDurationHours,
+    this.initialNote,
+  });
 
   @override
   State<BookingScreen> createState() => _BookingScreenState();
 }
 
 class _BookingScreenState extends State<BookingScreen> {
-  String _selectedPlate = '51G-12345 (Xe của tôi)';
-  DateTime _selectedDate = DateTime(2023, 10, 12);
-  TimeOfDay _selectedTime = const TimeOfDay(hour: 9, minute: 30);
+  final BackendUserService _userService = BackendUserService.instance;
+  final BackendParkingService _parkingService = BackendParkingService();
+
+  bool _isLoadingVehicles = false;
+  bool _isLoadingSlotOverview = false;
+  bool _isCheckingOverlap = false;
+  String? _vehiclesError;
+  String? _slotOverviewError;
+  List<UserVehicleDto> _vehicles = const [];
+  SlotOverviewDto? _slotOverview;
+
+  String? _selectedPlate;
+  DateTime _selectedDate = DateTime.now();
+  TimeOfDay _selectedTime = TimeOfDay.now();
   int _selectedDuration = 1;
   final _noteController = TextEditingController();
 
   final _durations = [1, 2, 3, 4, -1]; // -1 = cả ngày
+
+  @override
+  void initState() {
+    super.initState();
+    final now = DateTime.now();
+    final prefillArrival = widget.initialArrivalTime?.toLocal();
+    final defaultArrival =
+        (prefillArrival != null &&
+            prefillArrival.isAfter(now.subtract(const Duration(minutes: 1))))
+        ? prefillArrival
+        : now.add(const Duration(minutes: 15));
+    _selectedDate = DateTime(
+      defaultArrival.year,
+      defaultArrival.month,
+      defaultArrival.day,
+    );
+    _selectedTime = TimeOfDay(
+      hour: defaultArrival.hour,
+      minute: defaultArrival.minute,
+    );
+    _selectedDuration = _normalizeDuration(widget.initialDurationHours);
+    if (widget.initialNote != null && widget.initialNote!.trim().isNotEmpty) {
+      _noteController.text = widget.initialNote!.trim();
+    }
+    _loadVehicles();
+    _loadSlotOverview();
+  }
+
+  int _normalizeDuration(int? value) {
+    if (value == null) return 1;
+    if (_durations.contains(value)) return value;
+    if (value <= 0) return 1;
+    return value > 4 ? 4 : value;
+  }
+
+  Future<void> _loadVehicles() async {
+    if (!mounted) return;
+    setState(() {
+      _isLoadingVehicles = true;
+      _vehiclesError = null;
+    });
+
+    try {
+      final vehicles = await _userService.listVehicles();
+      if (!mounted) return;
+
+      final defaultVehicle = vehicles.where((v) => v.isDefault).toList();
+      String? nextSelected;
+      if (vehicles.isNotEmpty) {
+        final initialPlate = widget.initialPlate?.trim().toUpperCase();
+        final matchedInitial = vehicles.where((v) {
+          return v.licensePlate.trim().toUpperCase() == initialPlate;
+        }).toList();
+
+        if (matchedInitial.isNotEmpty) {
+          nextSelected = matchedInitial.first.licensePlate;
+        } else if (defaultVehicle.isNotEmpty) {
+          nextSelected = defaultVehicle.first.licensePlate;
+        } else {
+          nextSelected = vehicles.first.licensePlate;
+        }
+      }
+
+      setState(() {
+        _vehicles = vehicles;
+        _selectedPlate = nextSelected;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _vehiclesError = e.toString();
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLoadingVehicles = false;
+        });
+      }
+    }
+  }
 
   @override
   void dispose() {
@@ -26,7 +132,228 @@ class _BookingScreenState extends State<BookingScreen> {
 
   int get _estimatedFee {
     if (_selectedDuration == -1) return 80000;
-    return _selectedDuration * 15000;
+    return _selectedDuration * 10000;
+  }
+
+  DateTime _selectedArrival() {
+    return DateTime(
+      _selectedDate.year,
+      _selectedDate.month,
+      _selectedDate.day,
+      _selectedTime.hour,
+      _selectedTime.minute,
+    );
+  }
+
+  DateTime _calculateEnd(DateTime start, int durationHours) {
+    final normalizedDuration = durationHours == -1 ? 24 : durationHours;
+    return start.add(Duration(hours: normalizedDuration));
+  }
+
+  bool _isBlockingStatus(String rawStatus) {
+    final status = rawStatus.trim().toUpperCase();
+    return status == 'ACTIVE';
+  }
+
+  ParkingReservationDto? _findOverlappedReservation(
+    List<ParkingReservationDto> reservations,
+    DateTime newStart,
+    DateTime newEnd,
+  ) {
+    for (final reservation in reservations) {
+      if (!_isBlockingStatus(reservation.status)) continue;
+
+      final existingStart = reservation.arrivalTime?.toLocal();
+      if (existingStart == null) continue;
+
+      final existingEnd = _calculateEnd(
+        existingStart,
+        reservation.durationHours <= 0 ? 1 : reservation.durationHours,
+      );
+
+      final isOverlap =
+          newStart.isBefore(existingEnd) && existingStart.isBefore(newEnd);
+      if (isOverlap) return reservation;
+    }
+    return null;
+  }
+
+  String _formatDateTime(DateTime value) {
+    final day = value.day.toString().padLeft(2, '0');
+    final month = value.month.toString().padLeft(2, '0');
+    final year = value.year.toString();
+    final hour = value.hour.toString().padLeft(2, '0');
+    final minute = value.minute.toString().padLeft(2, '0');
+    return '$day/$month/$year $hour:$minute';
+  }
+
+  Future<void> _loadSlotOverview({bool silent = false}) async {
+    if (!mounted) return;
+
+    if (!silent) {
+      setState(() {
+        _isLoadingSlotOverview = true;
+        _slotOverviewError = null;
+      });
+    }
+
+    try {
+      final overview = await _parkingService.getAppSlotOverview();
+      if (!mounted) return;
+
+      setState(() {
+        _slotOverview = overview;
+        _slotOverviewError = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _slotOverviewError = e.toString();
+      });
+    } finally {
+      if (mounted && !silent) {
+        setState(() {
+          _isLoadingSlotOverview = false;
+        });
+      }
+    }
+  }
+
+  String _slotBadgeText() {
+    if (_slotOverview != null) {
+      if (_slotOverview!.isFull) {
+        return 'Bãi đang đầy';
+      }
+      return 'Còn ${_slotOverview!.availableSlots}/${_slotOverview!.totalSlots} chỗ trống';
+    }
+
+    if (_isLoadingSlotOverview) {
+      return 'Đang đồng bộ số chỗ...';
+    }
+
+    if (_slotOverviewError != null) {
+      return 'Chưa đồng bộ được số chỗ';
+    }
+
+    return 'Đang chờ dữ liệu slot';
+  }
+
+  Color _slotBadgeColor() {
+    if (_slotOverview != null) {
+      return _slotOverview!.isFull ? AppColors.error : AppColors.success;
+    }
+    if (_slotOverviewError != null) {
+      return AppColors.warning;
+    }
+    return AppColors.grey;
+  }
+
+  Future<void> _confirmBooking() async {
+    final plate = _selectedPlate;
+    if (plate == null || plate.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Vui lòng chọn biển số xe trước')),
+      );
+      return;
+    }
+
+    if (_isCheckingOverlap) return;
+
+    setState(() {
+      _isCheckingOverlap = true;
+    });
+
+    try {
+      await _loadSlotOverview(silent: true);
+      if (_slotOverview?.isFull == true) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Bãi đang đầy, không thể đặt chỗ thêm'),
+            backgroundColor: AppColors.error,
+          ),
+        );
+        return;
+      }
+
+      final arrival = _selectedArrival();
+      final now = DateTime.now();
+      if (arrival.isBefore(now.subtract(const Duration(minutes: 5)))) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Giờ đến đã qua, vui lòng chọn thời gian hiện tại hoặc tương lai',
+            ),
+            backgroundColor: AppColors.warning,
+          ),
+        );
+        return;
+      }
+
+      final end = _calculateEnd(arrival, _selectedDuration);
+
+      final reservations = await _userService.listMyReservations(
+        licensePlate: plate,
+        status: 'active',
+        limit: 200,
+      );
+
+      final overlapped = _findOverlappedReservation(reservations, arrival, end);
+      if (overlapped != null) {
+        final existedStart = overlapped.arrivalTime?.toLocal();
+        final existedEnd = existedStart == null
+            ? null
+            : _calculateEnd(existedStart, overlapped.durationHours);
+
+        final overlapWindow = existedStart == null || existedEnd == null
+            ? ''
+            : '\nKhung giờ đã đặt: ${_formatDateTime(existedStart)} - ${_formatDateTime(existedEnd)}';
+
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Biển số $plate đã có lượt đặt trùng giờ.'
+              '$overlapWindow',
+            ),
+            backgroundColor: AppColors.warning,
+            duration: const Duration(seconds: 4),
+          ),
+        );
+        return;
+      }
+
+      if (!mounted) return;
+      await Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => BookingConfirmationScreen(
+            plateNumber: plate,
+            date: _selectedDate,
+            time: _selectedTime,
+            fee: _estimatedFee,
+            durationHours: _selectedDuration,
+            note: _noteController.text,
+          ),
+        ),
+      );
+      await _loadSlotOverview(silent: true);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Không kiểm tra được trùng giờ: $e'),
+          backgroundColor: AppColors.error,
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isCheckingOverlap = false;
+        });
+      }
+    }
   }
 
   Future<void> _pickDate() async {
@@ -49,6 +376,9 @@ class _BookingScreenState extends State<BookingScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final slotBadgeColor = _slotBadgeColor();
+    final slotBadgeText = _slotBadgeText();
+
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
@@ -100,7 +430,7 @@ class _BookingScreenState extends State<BookingScreen> {
                           vertical: 4,
                         ),
                         decoration: BoxDecoration(
-                          color: AppColors.success.withValues(alpha: 0.1),
+                          color: slotBadgeColor.withValues(alpha: 0.1),
                           borderRadius: BorderRadius.circular(12),
                         ),
                         child: Row(
@@ -108,17 +438,17 @@ class _BookingScreenState extends State<BookingScreen> {
                             Container(
                               width: 6,
                               height: 6,
-                              decoration: const BoxDecoration(
-                                color: AppColors.success,
+                              decoration: BoxDecoration(
+                                color: slotBadgeColor,
                                 shape: BoxShape.circle,
                               ),
                             ),
                             const SizedBox(width: 6),
-                            const Text(
-                              'Còn 12/50 chỗ trống hôm nay',
+                            Text(
+                              slotBadgeText,
                               style: TextStyle(
                                 fontSize: 12,
-                                color: AppColors.success,
+                                color: slotBadgeColor,
                                 fontWeight: FontWeight.w500,
                               ),
                             ),
@@ -154,6 +484,18 @@ class _BookingScreenState extends State<BookingScreen> {
               ),
             ),
             const SizedBox(height: 8),
+            if (_vehiclesError != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Text(
+                  _vehiclesError!,
+                  style: const TextStyle(
+                    color: AppColors.error,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 16),
               decoration: BoxDecoration(
@@ -166,10 +508,21 @@ class _BookingScreenState extends State<BookingScreen> {
                   value: _selectedPlate,
                   isExpanded: true,
                   icon: const Icon(Icons.keyboard_arrow_down),
-                  items: ['51G-12345 (Xe của tôi)', '59H-987.65']
-                      .map((e) => DropdownMenuItem(value: e, child: Text(e)))
+                  items: _vehicles
+                      .map(
+                        (v) => DropdownMenuItem(
+                          value: v.licensePlate,
+                          child: Text(
+                            v.isDefault
+                                ? '${v.licensePlate} (Xe của tôi)'
+                                : v.licensePlate,
+                          ),
+                        ),
+                      )
                       .toList(),
-                  onChanged: (v) => setState(() => _selectedPlate = v!),
+                  onChanged: _isLoadingVehicles
+                      ? null
+                      : (v) => setState(() => _selectedPlate = v),
                 ),
               ),
             ),
@@ -348,7 +701,7 @@ class _BookingScreenState extends State<BookingScreen> {
                         ),
                         const SizedBox(height: 2),
                         const Text(
-                          'THANH TOÁN SAU KHI HOÀN TẤT GỬI XE',
+                          'THANH TOÁN QR ĐỂ XÁC NHẬN ĐẶT CHỖ',
                           style: TextStyle(
                             fontSize: 10,
                             color: AppColors.textSecondary,
@@ -374,19 +727,7 @@ class _BookingScreenState extends State<BookingScreen> {
               width: double.infinity,
               height: 52,
               child: ElevatedButton(
-                onPressed: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => BookingConfirmationScreen(
-                        plateNumber: _selectedPlate.split(' ').first,
-                        date: _selectedDate,
-                        time: _selectedTime,
-                        fee: _estimatedFee,
-                      ),
-                    ),
-                  );
-                },
+                onPressed: _confirmBooking,
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppColors.primary,
                   foregroundColor: Colors.white,
@@ -394,20 +735,29 @@ class _BookingScreenState extends State<BookingScreen> {
                     borderRadius: BorderRadius.circular(26),
                   ),
                 ),
-                child: const Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      'XÁC NHẬN ĐẶT CHỖ',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
+                child: _isCheckingOverlap
+                    ? const SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            'XÁC NHẬN ĐẶT CHỖ',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          SizedBox(width: 8),
+                          Icon(Icons.arrow_forward, size: 20),
+                        ],
                       ),
-                    ),
-                    SizedBox(width: 8),
-                    Icon(Icons.arrow_forward, size: 20),
-                  ],
-                ),
               ),
             ),
             const SizedBox(height: 20),

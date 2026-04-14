@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../constants/app_colors.dart';
+import '../services/backend_user_service.dart';
 
 class EditProfileScreen extends StatefulWidget {
   const EditProfileScreen({super.key});
@@ -9,10 +10,74 @@ class EditProfileScreen extends StatefulWidget {
 }
 
 class _EditProfileScreenState extends State<EditProfileScreen> {
-  final _nameController = TextEditingController(text: 'Nguyễn Văn An');
+  final BackendUserService _userService = BackendUserService.instance;
+
+  final _nameController = TextEditingController();
   final _emailController = TextEditingController();
   String _selectedGender = 'Nam';
   DateTime _birthday = DateTime(1995, 5, 20);
+  bool _isLoadingProfile = false;
+  String? _loadError;
+  String _phoneDisplay = '--';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadProfile();
+  }
+
+  Future<void> _loadProfile() async {
+    if (!mounted) return;
+
+    setState(() {
+      _isLoadingProfile = true;
+      _loadError = null;
+    });
+
+    try {
+      final profile = await _userService.getMyProfile();
+      if (!mounted) return;
+
+      _nameController.text = profile.fullName;
+      _emailController.text = profile.email ?? '';
+
+      setState(() {
+        final phone = _formatVietnamPhone(profile.phone);
+        _phoneDisplay = phone.isEmpty ? '--' : phone;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loadError = e.toString();
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isLoadingProfile = false;
+        });
+      }
+    }
+  }
+
+  String _formatVietnamPhone(String raw) {
+    final digits = raw.replaceAll(RegExp(r'\D'), '');
+    if (digits.isEmpty) return '';
+
+    var local = digits;
+    if (digits.startsWith('84') && digits.length >= 10) {
+      local = '0${digits.substring(2)}';
+    }
+
+    if (local.length == 10) {
+      return '${local.substring(0, 4)} ${local.substring(4, 7)} ${local.substring(7)}';
+    }
+
+    if (local.length == 11) {
+      return '${local.substring(0, 5)} ${local.substring(5, 8)} ${local.substring(8)}';
+    }
+
+    return local;
+  }
 
   @override
   void dispose() {
@@ -35,6 +100,10 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final avatarInitial = _nameController.text.trim().isEmpty
+        ? 'U'
+        : _nameController.text.trim().substring(0, 1).toUpperCase();
+
     return Scaffold(
       backgroundColor: AppColors.background,
       appBar: AppBar(
@@ -50,12 +119,14 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
         centerTitle: true,
         actions: [
           TextButton(
-            onPressed: () {
-              ScaffoldMessenger.of(
-                context,
-              ).showSnackBar(const SnackBar(content: Text('Đã lưu thay đổi!')));
-              Navigator.pop(context);
-            },
+            onPressed: _isLoadingProfile
+                ? null
+                : () {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Đã lưu thay đổi!')),
+                    );
+                    Navigator.pop(context);
+                  },
             child: const Text(
               'Lưu',
               style: TextStyle(
@@ -72,6 +143,24 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
         child: Column(
           children: [
             const SizedBox(height: 8),
+            if (_loadError != null)
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 16),
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: AppColors.errorLight,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  _loadError!,
+                  style: const TextStyle(
+                    color: AppColors.error,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+              ),
             // Avatar
             Center(
               child: Column(
@@ -85,10 +174,10 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                           color: AppColors.primary,
                           shape: BoxShape.circle,
                         ),
-                        child: const Center(
+                        child: Center(
                           child: Text(
-                            'A',
-                            style: TextStyle(
+                            avatarInitial,
+                            style: const TextStyle(
                               color: Colors.white,
                               fontSize: 36,
                               fontWeight: FontWeight.bold,
@@ -149,6 +238,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                   const SizedBox(height: 8),
                   TextField(
                     controller: _nameController,
+                    enabled: !_isLoadingProfile,
                     decoration: InputDecoration(
                       filled: true,
                       fillColor: AppColors.greyBackground,
@@ -201,12 +291,16 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                       borderRadius: BorderRadius.circular(12),
                     ),
                     child: Row(
-                      children: const [
-                        Icon(Icons.phone, size: 18, color: AppColors.grey),
-                        SizedBox(width: 10),
+                      children: [
+                        const Icon(
+                          Icons.phone,
+                          size: 18,
+                          color: AppColors.grey,
+                        ),
+                        const SizedBox(width: 10),
                         Text(
-                          '0901 234 567',
-                          style: TextStyle(
+                          _phoneDisplay,
+                          style: const TextStyle(
                             fontSize: 15,
                             color: AppColors.textSecondary,
                           ),
@@ -338,6 +432,7 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
                   const SizedBox(height: 8),
                   TextField(
                     controller: _emailController,
+                    enabled: !_isLoadingProfile,
                     keyboardType: TextInputType.emailAddress,
                     decoration: InputDecoration(
                       hintText: 'example@gmail.com',
@@ -357,12 +452,14 @@ class _EditProfileScreenState extends State<EditProfileScreen> {
               width: double.infinity,
               height: 52,
               child: ElevatedButton(
-                onPressed: () {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Đã lưu thay đổi!')),
-                  );
-                  Navigator.pop(context);
-                },
+                onPressed: _isLoadingProfile
+                    ? null
+                    : () {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('Đã lưu thay đổi!')),
+                        );
+                        Navigator.pop(context);
+                      },
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppColors.primary,
                   foregroundColor: Colors.white,

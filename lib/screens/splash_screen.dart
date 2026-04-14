@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
-import '../constants/app_colors.dart';
+import '../services/backend_auth_service.dart';
 import 'login_screen.dart';
+import 'main_navigation.dart';
 
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
@@ -13,6 +14,18 @@ class _SplashScreenState extends State<SplashScreen>
     with SingleTickerProviderStateMixin {
   late AnimationController _controller;
 
+  Future<void> _navigateAfterSplash() async {
+    final hasSession = await BackendAuthService.instance.hasSession();
+    if (!mounted) return;
+
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(
+        builder: (_) =>
+            hasSession ? const MainNavigation() : const LoginScreen(),
+      ),
+    );
+  }
+
   @override
   void initState() {
     super.initState();
@@ -22,9 +35,7 @@ class _SplashScreenState extends State<SplashScreen>
     )..forward();
     _controller.addStatusListener((status) {
       if (status == AnimationStatus.completed) {
-        Navigator.of(context).pushReplacement(
-          MaterialPageRoute(builder: (_) => const LoginScreen()),
-        );
+        _navigateAfterSplash();
       }
     });
   }
